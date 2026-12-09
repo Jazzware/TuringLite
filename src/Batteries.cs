@@ -29,7 +29,11 @@ public static class BatteryReader
             try { result.AddRange(read(log)); }
             catch (Exception ex) { log?.Invoke("Error: " + ex.Message); }
         }
-        return result;
+        // El mismo dispositivo puede verse dos veces (p. ej. un ratón cargando por cable y también en su receptor):
+        // se queda la lectura con batería y, si la hay, la que dice que está cargando.
+        return result.GroupBy(b => b.Id)
+            .Select(g => g.OrderByDescending(b => b.Percent != null).ThenByDescending(b => b.Charging).First())
+            .ToList();
     }
 
     /// <summary>Colecciones HID de un VID/PID con una página de uso concreta (cada colección es una ruta distinta en Windows).</summary>
@@ -82,12 +86,31 @@ public static class BatteryCache
         lock (Gate) _timer ??= new System.Threading.Timer(_ => Poll(), null, TimeSpan.Zero, Every);
     }
 
+    /// <summary>
+    /// Un fallo puntual (otra app usando el dispositivo) no borra el último valor, pero solo durante una lectura:
+    /// un dispositivo apagado pasa a "--" en la siguiente (uno o dos minutos como mucho).
+    /// </summary>
+    static readonly TimeSpan KeepLast = TimeSpan.FromSeconds(70);
+    static readonly Dictionary<string, (BatteryInfo Info, DateTime At)> Seen = new();
+
     static void Poll()
     {
         if (Interlocked.Exchange(ref _busy, 1) == 1) return; // la anterior aún no terminó
         try
         {
-            _latest = BatteryReader.ReadAll();
+            var now = DateTime.UtcNow;
+            var fresh = BatteryReader.ReadAll();
+            var result = new List<BatteryInfo>();
+            foreach (var b in fresh)
+            {
+                if (b.Percent != null) { Seen[b.Id] = (b, now); result.Add(b); }
+                else if (Seen.TryGetValue(b.Id, out var last) && now - last.At < KeepLast) result.Add(last.Info);
+                else result.Add(b);
+            }
+            // Un dispositivo que no apareció en esta lectura pero sí hace poco se mantiene con su último valor.
+            foreach (var (id, last) in Seen)
+                if (result.All(r => r.Id != id) && now - last.At < KeepLast) result.Add(last.Info);
+            _latest = result;
             Ready = true;
         }
         catch (Exception) { /* conserva la última lectura */ }
@@ -100,12 +123,19 @@ static class Hidpp
 {
     const byte LongReport = 0x11;
     const byte SoftwareId = 0x0B;           // identifica nuestras peticiones; G HUB usa otros
-    const int ReplyTimeoutMs = 600;
-    const int PingTimeoutMs = 250;
+    // Un ratón LIGHTSPEED en reposo tarda ~800 ms en contestar (medido con un PRO X2 SUPERSTRIKE).
+    const int ReplyTimeoutMs = 1500;
+    const int PingTimeoutMs = 1500;
+
+    /// <summary>Dispositivo emparejado en un receptor, según sus registros (existe aunque esté apagado).</summary>
+    sealed record Paired(byte Index, string Serial, string Name, BatteryKind Kind);
 
     public static IEnumerable<BatteryInfo> Read(Action<string>? log)
     {
         var list = new List<BatteryInfo>();
+        // Cada receptor o dispositivo expone dos colecciones HID++: informes cortos (uso 1) y largos (uso 2).
+        // Se agrupan por su instancia USB para no confundir dos receptores del mismo modelo.
+        var shorts = BatteryReader.Collections(0x046D, null, 0xFF00, 0x0001).ToList();
         foreach (var dev in BatteryReader.Collections(0x046D, null, 0xFF00, 0x0002))
         {
             if (!dev.TryOpen(out HidStream stream)) { log?.Invoke($"HID++ {dev.ProductID:X4}: no se pudo abrir"); continue; }
@@ -114,52 +144,176 @@ static class Hidpp
                 stream.ReadTimeout = ReplyTimeoutMs;
                 stream.WriteTimeout = ReplyTimeoutMs;
                 int outLen = dev.GetMaxOutputReportLength();
-                log?.Invoke($"HID++ {dev.ProductID:X4}: abierto (informe de salida {outLen} bytes)");
-                // Receptor: dispositivos en los índices 1-6. Dispositivo con cable o dongle directo: índice 0xFF.
-                foreach (byte index in new byte[] { 1, 2, 3, 4, 5, 6, 0xFF })
+                string key = InstanceKey(dev.DevicePath);
+                log?.Invoke($"HID++ {dev.ProductID:X4} [{key}]: abierto");
+
+                var shortDev = shorts.FirstOrDefault(d => d.ProductID == dev.ProductID && InstanceKey(d.DevicePath) == key);
+                var paired = shortDev != null ? PairedDevices(shortDev, stream, log) : new List<Paired>();
+                if (paired.Count > 0)
                 {
-                    var info = ReadDevice(stream, outLen, dev.ProductID, index, log);
-                    if (info != null) list.Add(info);
+                    // Receptor: un elemento por dispositivo emparejado, encendido o no.
+                    foreach (var p in paired)
+                        list.Add(ReadDevice(stream, outLen, p.Index, $"logi:{p.Serial}", p.Name, p.Kind, log)
+                                 ?? new BatteryInfo($"logi:{p.Serial}", p.Name, p.Kind, null, false, "HID++"));
+                }
+                else if (Request(stream, outLen, 0xFF, 0x00, 1, log, PingTimeoutMs, 0, 0, 0x5A) != null)
+                {
+                    // Dispositivo directo (con cable, cargando, o con su propio dongle): contesta en 0xFF, y a veces
+                    // en cualquier índice, así que no se prueban más. Se identifica por su número de serie, el mismo
+                    // que da su receptor, para que cuente como un solo dispositivo.
+                    string id = UnitId(stream, outLen, 0xFF, key, log) is { } unit ? $"logi:{unit}" : $"logi:{dev.ProductID:X4}:{key}";
+                    if (ReadDevice(stream, outLen, 0xFF, id, null, BatteryKind.Unknown, log) is { } info) list.Add(info);
+                }
+                else
+                {
+                    // Receptor sin registro de emparejamiento: se prueban los índices de sus dispositivos.
+                    foreach (byte index in new byte[] { 1, 2, 3, 4, 5, 6 })
+                    {
+                        string baseId = $"logi:{dev.ProductID:X4}:{key}:{index:X2}";
+                        string id = UnitId(stream, outLen, index, baseId, log) is { } unit ? $"logi:{unit}" : baseId;
+                        if (ReadDevice(stream, outLen, index, id, null, BatteryKind.Unknown, log) is { } info) list.Add(info);
+                    }
                 }
             }
         }
         return list;
     }
 
-    static BatteryInfo? ReadDevice(HidStream s, int outLen, int pid, byte index, Action<string>? log)
+    static readonly System.Collections.Concurrent.ConcurrentDictionary<string, string> Units = new();
+
+    /// <summary>Número de serie (unit ID) con la característica 0x0003 Device Information. Se guarda por ruta.</summary>
+    static string? UnitId(HidStream s, int outLen, byte index, string cacheKey, Action<string>? log)
     {
+        if (Units.TryGetValue(cacheKey, out var known)) return known;
+        if (Feature(s, outLen, index, 0x0003, log) is not byte f || f == 0) return null;
+        if (Request(s, outLen, index, f, 0, log) is not { } info) return null;
+        var unit = $"{info[1]:X2}{info[2]:X2}{info[3]:X2}{info[4]:X2}";
+        if (unit == "00000000") return null;
+        Units[cacheKey] = unit;
+        return unit;
+    }
+
+    /// <summary>Parte de la ruta del dispositivo que comparten las colecciones de un mismo receptor.</summary>
+    static string InstanceKey(string path)
+    {
+        var m = System.Text.RegularExpressions.Regex.Match(path.ToLowerInvariant(), @"#([0-9a-f]+&[0-9a-f]+)&");
+        return m.Success ? m.Groups[1].Value : path;
+    }
+
+    /// <summary>
+    /// Registro 0x2B5 del receptor (HID++ 1.0): emparejamiento (0x20+n), número de serie (0x30+n) y nombre (0x40+n).
+    /// La petición va por la colección corta y la respuesta llega por la larga.
+    /// </summary>
+    static List<Paired> PairedDevices(HidDevice shortDev, HidStream longStream, Action<string>? log)
+    {
+        var list = new List<Paired>();
+        if (!shortDev.TryOpen(out HidStream s)) return list;
+        using (s)
+        {
+            int outLen = shortDev.GetMaxOutputReportLength();
+            for (byte n = 1; n <= 6; n++)
+            {
+                if (ReadRegister(s, outLen, longStream, (byte)(0x20 + n - 1)) is not { } pair) continue;
+                var ext = ReadRegister(s, outLen, longStream, (byte)(0x30 + n - 1));
+                var nameReg = ReadRegister(s, outLen, longStream, (byte)(0x40 + n - 1));
+                string serial = ext != null ? $"{ext[1]:X2}{ext[2]:X2}{ext[3]:X2}{ext[4]:X2}" : $"{shortDev.ProductID:X4}-{n}";
+                string name = "Logitech";
+                if (nameReg != null)
+                {
+                    int len = Math.Min(nameReg[1], nameReg.Length - 2);
+                    name = Encoding.ASCII.GetString(nameReg, 2, Math.Max(0, len)).Trim();
+                }
+                var kind = (pair[7] & 0x0F) switch
+                {
+                    1 => BatteryKind.Keyboard,
+                    2 or 8 or 9 => BatteryKind.Mouse,
+                    0x0A => BatteryKind.Headset,
+                    _ => BatteryKind.Other,
+                };
+                log?.Invoke($"  emparejado {n}: {name} ({kind}) serie {serial}");
+                list.Add(new Paired(n, serial, name, kind));
+            }
+        }
+        return list;
+    }
+
+    /// <summary>Lee un registro largo del receptor (0x83, registro 0xB5). Devuelve los 16 bytes desde el parámetro.</summary>
+    static byte[]? ReadRegister(HidStream shortStream, int outLen, HidStream longStream, byte param)
+    {
+        var req = new byte[Math.Max(outLen, 7)];
+        req[0] = 0x10; req[1] = 0xFF; req[2] = 0x83; req[3] = 0xB5; req[4] = param;
+        try { shortStream.Write(req, 0, outLen); }
+        catch (Exception) { return null; }
+        var reply = new byte[64];
+        var deadline = DateTime.UtcNow.AddMilliseconds(400);
+        while (DateTime.UtcNow < deadline)
+        {
+            int n;
+            longStream.ReadTimeout = Math.Max(1, (int)(deadline - DateTime.UtcNow).TotalMilliseconds);
+            try { n = longStream.Read(reply, 0, reply.Length); }
+            catch (TimeoutException) { return null; }
+            catch (IOException) { return null; }
+            if (n >= 20 && reply[1] == 0xFF && reply[2] == 0x83 && reply[3] == 0xB5 && reply[4] == param)
+            {
+                var data = new byte[16];
+                Array.Copy(reply, 4, data, 0, 16);
+                return data;
+            }
+        }
+        return null;
+    }
+
+    /// <summary>Lo que no cambia de un dispositivo: nombre, tipo y dónde se lee su batería.</summary>
+    sealed record Known(string Name, BatteryKind Kind, byte FeatureIndex, ushort Feature);
+
+    /// <summary>Datos fijos por dispositivo: tras la primera lectura, cada actualización es una sola petición.</summary>
+    static readonly System.Collections.Concurrent.ConcurrentDictionary<string, Known> Cache = new();
+
+    static BatteryInfo? ReadDevice(HidStream s, int outLen, byte index, string id, string? knownName, BatteryKind knownKind, Action<string>? log)
+    {
+        if (Cache.TryGetValue(id, out var known))
+        {
+            // Un reintento: si tampoco contesta, está apagado o fuera de alcance.
+            if ((ReadLevel(s, outLen, index, known.FeatureIndex, known.Feature, log)
+                 ?? ReadLevel(s, outLen, index, known.FeatureIndex, known.Feature, log)) is { } level)
+                return new BatteryInfo(id, known.Name, known.Kind, level.Percent, level.Charging, "HID++");
+            Cache.TryRemove(id, out _); // no contestó: la próxima vez se vuelve a identificar desde cero
+            return null;
+        }
+
         // Ping (raíz, función 1): solo los dispositivos HID++ 2.0 encendidos responden con la versión.
-        // Espera corta: en un receptor, los índices vacíos no responden por esta colección.
         var ping = Request(s, outLen, index, 0x00, 1, log, PingTimeoutMs, 0, 0, 0x5A);
         if (ping == null) return null;
-        string id = $"logi:{pid:X4}:{index:X2}";
-        string name = Name(s, outLen, index, log) ?? $"Logitech {pid:X4} #{index}";
+        string name = Name(s, outLen, index, log) ?? knownName ?? $"Logitech #{index}";
         var kind = Kind(s, outLen, index, log);
+        if (kind is BatteryKind.Unknown or BatteryKind.Other && knownKind != BatteryKind.Unknown) kind = knownKind;
 
-        int? percent = null;
-        bool charging = false;
-        if (Feature(s, outLen, index, 0x1004, log) is byte unified and > 0
-            && Request(s, outLen, index, unified, 1, log) is { } u)
+        foreach (ushort feature in new ushort[] { 0x1004, 0x1000, 0x1001 })
         {
-            percent = u[0];
-            charging = u[2] is 1 or 2 or 3;
+            if (Feature(s, outLen, index, feature, log) is not byte f || f == 0) continue;
+            if (ReadLevel(s, outLen, index, f, feature, log) is not { } level) continue;
+            Cache[id] = new Known(name, kind, f, feature);
+            log?.Invoke($"  índice {index:X2}: {name} ({kind}) → {level.Percent} %{(level.Charging ? " cargando" : "")} (0x{feature:X4})");
+            return new BatteryInfo(id, name, kind, level.Percent, level.Charging, "HID++");
         }
-        else if (Feature(s, outLen, index, 0x1000, log) is byte status and > 0
-                 && Request(s, outLen, index, status, 0, log) is { } b)
+        log?.Invoke($"  índice {index:X2}: {name} ({kind}) sin característica de batería");
+        return new BatteryInfo(id, name, kind, null, false, "HID++");
+    }
+
+    /// <summary>Nivel con la característica de batería que tenga el dispositivo.</summary>
+    static (int Percent, bool Charging)? ReadLevel(HidStream s, int outLen, byte index, byte f, ushort feature, Action<string>? log)
+    {
+        switch (feature)
         {
-            percent = b[0];
-            charging = b[2] is 1 or 2 or 3;
+            case 0x1004 when Request(s, outLen, index, f, 1, log) is { } u:
+                return (u[0], u[2] is 1 or 2 or 3);
+            case 0x1000 when Request(s, outLen, index, f, 0, log) is { } b:
+                return (b[0], b[2] is 1 or 2 or 3);
+            case 0x1001 when Request(s, outLen, index, f, 0, log) is { } v:
+                return (FromMillivolts((v[0] << 8) | v[1]), (v[2] & 0x80) != 0);
+            default:
+                return null;
         }
-        else if (Feature(s, outLen, index, 0x1001, log) is byte voltage and > 0
-                 && Request(s, outLen, index, voltage, 0, log) is { } v)
-        {
-            int mv = (v[0] << 8) | v[1];
-            percent = FromMillivolts(mv);
-            charging = (v[2] & 0x80) != 0;
-            log?.Invoke($"  {name}: {mv} mV");
-        }
-        log?.Invoke($"  índice {index:X2}: {name} ({kind}) → {(percent?.ToString() ?? "--")} %{(charging ? " cargando" : "")}");
-        return new BatteryInfo(id, name, kind, percent, charging, "HID++");
     }
 
     /// <summary>Índice de una característica (raíz, función 0). 0 = no la tiene.</summary>
@@ -251,7 +405,8 @@ static class Hidpp
 
 /// <summary>
 /// ASTRO A50 Gen 5: base USB 046D:0B1C, interfaz HID de fabricante (página 0xFF32). Tramas de 64 bytes con ID 0x02.
-/// Petición de batería: 02 0C 03 00 06 0C. Respuesta: 02 0C 06 00 06 00 [nivel %] [nivel2] [en base/cargando].
+/// Petición de batería: 02 0C 03 00 06 0C. Respuesta: 02 0C 06 00 06 xx [nivel bruto] [nivel %] [en base/cargando].
+/// El porcentaje que muestra G HUB es el byte 7 (comprobado: 3A 3C → G HUB 60 %); el byte 6 va unos puntos por debajo.
 /// Protocolo según HeadsetControl (lib/devices/logitech_astro_a50.hpp, GPL-3.0).
 /// </summary>
 static class AstroA50
@@ -288,7 +443,7 @@ static class AstroA50
                     log?.Invoke("  recibido: " + BatteryReader.Hex(reply, Math.Min(n, 12)));
                     if (n >= 9 && reply[0] == 0x02 && reply[4] == 0x06)
                     {
-                        percent = reply[6] <= 100 ? reply[6] : null;
+                        percent = reply[7] <= 100 ? reply[7] : reply[6] <= 100 ? reply[6] : null;
                         docked = reply[8] == 1;
                         break;
                     }
